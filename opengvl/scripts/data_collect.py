@@ -1,0 +1,349 @@
+"""Example script to collect data from LeRobot datasets."""
+import argparse
+import random
+from pathlib import Path
+
+from typing import Optional, List, Tuple, Dict
+import numpy as np
+import torch
+from datasets import Dataset, Features, Image, Value
+from loguru import logger
+import datetime
+from datetime import UTC
+import lerobot.datasets.lerobot_dataset as lerobot_dataset
+from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+from lerobot.datasets.push_dataset_to_hub.utils import calculate_episode_data_index
+from datetime import UTC, datetime
+from huggingface_hub import DatasetInfo, HfApi
+from dataclasses import dataclass, field
+import threading
+from threading import Thread, Semaphore
+
+
+class FetchedDataContainer:
+    def __init__(self, max_unprocessed_datasets: int = 10):
+        self.fetched_datasets = dict()
+        self.episodes_for_dataset = dict()
+        self.dataset_counter = 0
+        self.producer_slots = Semaphore(max_unprocessed_datasets)
+        self.datasets_semaphor = Semaphore(0)
+        self.processing_ended = False
+
+    def add_dataset(self, dataset_name: str):
+        self.fetched_datasets[self.dataset_counter] = dataset_name
+        self.dataset_counter += 1
+
+
+def dataset_download_job(candidates: List[str], 
+                       save_tmp_directory: str,
+                       fetched_data: FetchedDataContainer,
+                       n_episodes_percent: float):
+    
+    for repo_id in candidates:
+        if fetched_data.processing_ended:
+            break
+        logger.info(f"Loading dataset: {repo_id}")
+        fetched_data.producer_slots.acquire()
+    
+        meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=save_tmp_directory)
+        
+        num_episodes = meta.total_episodes
+        # n% of episodes
+        num_samples_ep = max(1, int(num_episodes * n_episodes_percent))
+        episode_indices = random.sample(range(num_episodes), num_samples_ep)
+        
+        try:
+            _ = lerobot_dataset.LeRobotDataset(repo_id,
+                root=save_tmp_directory, episodes=episode_indices) 
+        except Exception as e:
+            logger.error(f"Failed to load {repo_id}: {e}")
+            
+        fetched_data.episodes_for_dataset[repo_id] = episode_indices
+        fetched_data.add_dataset(repo_id)
+        
+        fetched_data.datasets_semaphor.release()
+
+    return
+
+
+def filter_datasets_by_date(
+    hub_api,
+    created_after: Optional[str] = None,
+    modified_after: Optional[str] = None,
+    created_before: Optional[str] = None,
+    modified_before: Optional[str] = None,
+    task_categories: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    limit: Optional[int] = None,
+    sort_by: str = "created_at",
+    descending: bool = True) -> list[DatasetInfo]:
+    """Filter datasets by creation/modification dates."""
+
+    def parse_date(date_str):
+        if date_str is None:
+            return None
+        return datetime.fromisoformat(date_str.replace("Z", "+00:00")).replace(tzinfo=UTC)
+
+    created_after_dt = parse_date(created_after)
+    modified_after_dt = parse_date(modified_after)
+    created_before_dt = parse_date(created_before)
+    modified_before_dt = parse_date(modified_before)
+
+    datasets = list(hub_api.list_datasets(
+        author='lerobot',
+        task_categories=task_categories, 
+        filter=tags))
+
+    logger.info(f"Got {len(datasets)} datasets to check")
+
+    filtered_datasets = []
+    for dataset in datasets:
+        if created_after_dt and dataset.created_at < created_after_dt:
+            continue
+        if created_before_dt and dataset.created_at > created_before_dt:
+            continue
+        if modified_after_dt and dataset.last_modified < modified_after_dt:
+            continue
+        if modified_before_dt and dataset.last_modified > modified_before_dt:
+            continue
+        filtered_datasets.append(dataset)
+
+    if sort_by == "created_at":
+        filtered_datasets.sort(key=lambda x: x.created_at, reverse=descending)
+    elif sort_by == "last_modified":
+        filtered_datasets.sort(key=lambda x: x.last_modified, reverse=descending)
+    elif sort_by == "downloads":
+        filtered_datasets.sort(key=lambda x: x.downloads or 0, reverse=descending)
+    elif sort_by == "likes":
+        filtered_datasets.sort(key=lambda x: x.likes or 0, reverse=descending)
+
+    if limit:
+        filtered_datasets = filtered_datasets[:limit]
+
+    return filtered_datasets
+
+
+def get_candidate_datasets(min_episodes: int = 50) -> list[str]:
+    api = HfApi()
+    logger.info("Listing LeRobot datasets...")
+
+    all_datasets = filter_datasets_by_date(
+        api,
+        created_after="2024-08-01",
+        task_categories="robotics",
+        tags=["LeRobot"],
+        sort_by="created_at",    
+        descending=False,
+    )
+    return [d.id for d in all_datasets]
+
+
+def get_current_cameras(item, camera_keys):
+    current_cameras = []
+    for key in camera_keys:
+        img_tensor = item[key]
+        if isinstance(img_tensor, torch.Tensor):
+            # Convert CHW -> HWC and scale if needed
+            img_np = img_tensor.permute(1, 2, 0).numpy()
+            if img_np.dtype == np.float32 or img_np.dtype == np.float64:
+                if img_np.max() <= 1.0:
+                    img_np = (img_np * 255).astype(np.uint8)
+                else:
+                    img_np = img_np.astype(np.uint8)
+            current_cameras.append(img_np)
+
+    return current_cameras
+
+
+def validate_dataset_and_get_meta(repo_id: str,
+                                  min_episodes: int,
+                                  min_cameras: int,
+                                  save_tmp_directory: str) -> Tuple:
+    try:
+        meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=save_tmp_directory)
+    except Exception as e:
+        logger.warning(f"Skipping {repo_id}: Metadata error: {e}")
+        raise RuntimeError
+
+    if meta.total_episodes < min_episodes:
+        logger.debug(f"Not enough episodes in dataset: {meta.total_episodes}")
+        raise RuntimeError
+    
+    if "task_index" not in meta.features:
+        logger.debug("task_index not found in meta.features")
+        raise RuntimeError
+    
+    # Filter by camera count
+    camera_keys = sorted([k for k in meta.features if k.startswith("observation.images.")])
+    if len(camera_keys) < min_cameras:
+        logger.debug(f"Skipping {repo_id}: Found {len(camera_keys)} cameras, required {min_cameras}")
+        raise RuntimeError
+
+    # Filter by task description
+    if meta.tasks is None or len(meta.tasks) == 0:
+        logger.debug(f"Skipping {repo_id}: No task descriptions found")
+        raise RuntimeError
+    
+
+    return meta, camera_keys
+
+def process_dataset_generator(dataset_ids: list[str],
+        fetch_data: FetchedDataContainer,
+        n_episodes_percent: float, # m_steps_percent: float,
+        min_cameras: int = 3, max_datapoints: int | None = None,
+        min_episodes: int = 50, save_tmp_directory: str = None):
+    datapoints_collected = 0
+    for dataset_index, repo_id in enumerate(dataset_ids):
+        if (max_datapoints is not None 
+            and datapoints_collected >= max_datapoints):
+            break
+        
+        fetch_data.datasets_semaphor.acquire()
+        fetch_data.producer_slots.release()
+        
+        logger.info(f"Inspecting {repo_id}...")
+
+        try:
+           meta, camera_keys = validate_dataset_and_get_meta(repo_id=repo_id, 
+                min_episodes=min_episodes, min_cameras=min_cameras,
+                save_tmp_directory=save_tmp_directory)
+        except Exception as e:
+            continue
+
+        logger.info("Validated correctly")
+
+        # Filter by task description
+        if meta.tasks is None or len(meta.tasks) == 0:
+            logger.debug(f"Skipping {repo_id}: No task descriptions found")
+            continue
+
+        num_episodes = meta.total_episodes
+        # n% of episodes
+        num_samples_ep = max(1, int(num_episodes * n_episodes_percent))
+        episode_indices = random.sample(range(num_episodes), num_samples_ep)
+        
+        # TODO: remove this
+        episode_indices = [0]
+
+        logger.info(f"Sampling {num_samples_ep} episodes from {repo_id}")
+        logger.info(f"Loading {repo_id}...")
+
+        try:
+            ds = lerobot_dataset.LeRobotDataset(repo_id, root=save_tmp_directory,
+                                                episodes=episode_indices) 
+        except Exception as e:
+            logger.error(f"Failed to load {repo_id}: {e}")
+            continue
+            
+        episode_data_indices = calculate_episode_data_index(ds.hf_dataset)
+        
+        episode_indices = sorted(episode_indices)
+
+        for ep_idx in episode_indices:
+
+            if (max_datapoints is not None 
+                and datapoints_collected >= max_datapoints):
+                break
+
+            # Get episode boundaries
+            from_idx = int(episode_data_indices["from"][ep_idx].item())
+            to_idx = int(episode_data_indices["to"][ep_idx].item())
+            length = to_idx - from_idx
+
+            # steps_for_episode = random.sample(range(from_idx, to_idx),
+            #                                   int(m_steps_percent * length))
+
+            logger.info(f"Checking {ep_idx}: {from_idx} to {to_idx}")
+            # m% of steps per trajectory
+
+            for index in range(from_idx, to_idx):
+                try:
+                    item = ds[index]
+                except Exception as e:
+                    logger.error(f"Error reading index {index} from {repo_id}: {e}")
+                    continue
+
+                task_desc = item["task"]
+                step_index = index-from_idx
+                sample = {
+                    "dataset_id": repo_id,
+                    "episode_index": ep_idx,
+                    "step_index": step_index,
+                    "trajectory_length": length,
+                    "task_description": task_desc,
+                }
+
+                # Extract first 3 images
+                current_cameras = get_current_cameras(item, camera_keys)
+
+                # Map to generic image keys (image_{camera_index})
+                if len(current_cameras) >= min_cameras:
+                    for camera_index in range(0, min_cameras):
+                        sample[f"image_{camera_index}"] = current_cameras[camera_index]
+                        sample[f"camera_key_{camera_index}"] = camera_keys[camera_index]
+
+                    datapoints_collected += 1
+                    yield sample
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Collect reward model training data from LeRobot datasets.")
+    parser.add_argument("--output", type=str, required=True, help="Path to save output parquet dataset")
+    parser.add_argument("--n_episodes", type=float, default=0.01, help="Fraction of episodes to sample (e.g. 0.1 for 10%)")
+    # Save all frames for episode
+    # parser.add_argument("--m_steps", type=float, default=0.01, help="Fraction of steps per episode to sample (e.g. 0.1 for 10%)")
+    parser.add_argument("--min_cameras", type=int, default=1, help="Minimum number of cameras required")
+    parser.add_argument("--max_datapoints", type=int, default=30_0, help="Maximum number of datapoints to collect")
+    parser.add_argument("--min_episodes", type=int, default=1, help="Minimum number of episodes to collect")
+    parser.add_argument("--tmp_save_path", type=str, default="tmp_dir", help="Path to save temporary files")
+    
+    args = parser.parse_args()
+
+    candidates = get_candidate_datasets()
+    # candidates = ['lerobot/kitchen']
+    # candidates = ['lerobot/aloha_mobile_cabinet']
+    logger.info(f"Found {len(candidates)} potential datasets.")
+
+    tmp_save_directory = Path(args.tmp_save_path)
+    tmp_save_directory.mkdir(parents=True, exist_ok=True)
+
+    def generator():
+        fetch_data = FetchedDataContainer()
+        downloader_thread = Thread(target=dataset_download_job, 
+            kwargs={"candidates": candidates, 
+                  "save_tmp_directory": tmp_save_directory,
+                  "fetched_data": fetch_data,
+                  "n_episodes_percent": args.n_episodes})
+        downloader_thread.start()
+
+        yield from process_dataset_generator(
+            candidates, 
+            fetch_data,
+            args.n_episodes, 
+            args.m_steps, 
+            args.min_cameras,
+            args.max_datapoints,
+            args.min_episodes,
+            tmp_save_directory
+        )
+
+    # Define schema conforming to requirements
+    features = Features({
+        "dataset_id": Value("string"),
+        "episode_index": Value("int64"),
+        "step_index": Value("int64"),
+        "trajectory_length": Value("int64"),
+        "task_description": Value("string"),
+    })
+
+    for camera_number in range(args.min_cameras):
+        features[f"image_{camera_number}"] = Image()
+        features[f"camera_key_{camera_number}"] = Value("string")
+
+
+    logger.info("Starting data collection...")
+    ds = Dataset.from_generator(generator, features=features) # num_proc=3
+    
+    output_path = Path(args.output)
+    ds.save_to_disk(str(output_path), max_shard_size="1GB")
+    logger.info(f"Saved dataset to {output_path}")
