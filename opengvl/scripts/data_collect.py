@@ -8,16 +8,19 @@ import numpy as np
 import torch
 from loguru import logger
 import datetime
+import boto3
 from datetime import UTC
 from threading import Thread, Semaphore
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict, NamedTuple, Any
 from datasets import Dataset, Features, Image, Value
-import lerobot.datasets.lerobot_dataset as lerobot_dataset
-from lerobot.datasets.push_dataset_to_hub.utils import calculate_episode_data_index
 from datetime import UTC, datetime
 from huggingface_hub import DatasetInfo, HfApi
+import lerobot.datasets.lerobot_dataset as lerobot_dataset
+from lerobot.datasets.push_dataset_to_hub.utils import calculate_episode_data_index
 
+
+MAX_EPISODES = 1_000
 
 def get_save_dataset_directory(save_tmp_directory: Path,
                                repo_id: str):
@@ -54,34 +57,37 @@ def dataset_download_job(candidates: List[str],
     for repo_id in candidates:
         if fetched_data.processing_ended:
             break
+
         current_save_directory = get_save_dataset_directory(save_tmp_directory,
                                                             repo_id)
         logger.info(f"Loading dataset: {repo_id}")
         fetched_data.producer_slots.acquire()
-    
-        meta = lerobot_dataset.LeRobotDatasetMetadata(
-            repo_id, root=current_save_directory)
         
-        num_episodes = meta.total_episodes
-        # n% of episodes
-        num_samples_ep = max(1, int(num_episodes * n_episodes_percent))
-        episode_indices = random.sample(range(num_episodes), num_samples_ep)
-
-        logger.info(f"Sampling {num_samples_ep} episodes from {repo_id}")
-        logger.info(f"Loading {repo_id}...")
-
-
         try:
+            meta = lerobot_dataset.LeRobotDatasetMetadata(
+                repo_id, root=current_save_directory)
+            
+            num_episodes = min(meta.total_episodes, MAX_EPISODES)
+            # n% of episodes
+            num_samples_ep = max(1, int(num_episodes * n_episodes_percent))
+            episode_indices = random.sample(range(num_episodes), num_samples_ep)
+
+            logger.info(f"Sampling {num_samples_ep} episodes from {repo_id}")
+            logger.info(f"Loading {repo_id}...")
+
+
             _ = lerobot_dataset.LeRobotDataset(repo_id,
                 root=current_save_directory, 
                 episodes=episode_indices) 
-        except Exception as e:
-            logger.error(f"Failed to load {repo_id}: {e}")
             
-        logger.info(f"Fetched dataset: {repo_id} successfully")
-        fetched_data.episodes_for_dataset[repo_id] = episode_indices
-        fetched_data.add_dataset(repo_id)
+            logger.info(f"Fetched dataset: {repo_id} successfully")
+            fetched_data.episodes_for_dataset[repo_id] = episode_indices
         
+        except Exception as e:
+            fetched_data.episodes_for_dataset[repo_id] = None
+            logger.warning(f"Failed to load {repo_id}: {e}")
+
+        fetched_data.add_dataset(repo_id)
         fetched_data.datasets_semaphor.release()
 
     return
@@ -265,12 +271,16 @@ def process_dataset_episodes(ds: Dataset,
             and datapoints_collected >= max_datapoints):
             break
 
-        # Get episode boundaries
-        from_idx = int(episode_data_indices["from"][ep_idx].item())
-        to_idx = int(episode_data_indices["to"][ep_idx].item())
-        length = to_idx - from_idx
-        logger.info(f"Checking {ep_idx}: {from_idx} to {to_idx}")
-        
+        try:
+            # Get episode boundaries
+            from_idx = int(episode_data_indices["from"][ep_idx].item())
+            to_idx = int(episode_data_indices["to"][ep_idx].item())
+            length = to_idx - from_idx
+            logger.info(f"Checking {ep_idx}: {from_idx} to {to_idx}")
+        except Exception as e:
+            logger.error(f"ERROR: {episode_indices} {ep_idx}")
+            break
+
         for index in range(from_idx, to_idx):
             if (max_datapoints is not None 
                 and datapoints_collected >= max_datapoints):
@@ -280,7 +290,7 @@ def process_dataset_episodes(ds: Dataset,
                 item = ds[index]
             except Exception as e:
                 logger.error(f"Error reading index {index} from {repo_id}: {e}")
-                continue
+                break
 
             task_desc = item["task"]
             step_index = index - from_idx
@@ -302,9 +312,8 @@ def process_dataset_generator(dataset_ids: list[str],
         save_tmp_directory: Optional[Path] = None):
     
     datapoints_collected = 0
-    # for repo_id in dataset_ids:
+    
     for _ in dataset_ids:
-        
         if (max_datapoints is not None 
             and datapoints_collected >= max_datapoints):
             break
@@ -313,9 +322,14 @@ def process_dataset_generator(dataset_ids: list[str],
         fetch_data.producer_slots.release()
         
         repo_id, episode_indices = fetch_data.get_dataset()
-
         save_dataset_directory = get_save_dataset_directory(save_tmp_directory,
                                                             repo_id)
+
+        if episode_indices is None:
+            logger.info(f"{fetch_data.datasets_semaphor}=")
+            logger.info(f"{fetch_data.producer_slots}=")
+            delete_parsed_lerobot_dataset_files(save_dataset_directory)
+            continue
 
         logger.info(f"Inspecting {repo_id}...")
 
@@ -337,15 +351,16 @@ def process_dataset_generator(dataset_ids: list[str],
             ds = lerobot_dataset.LeRobotDataset(repo_id,
                                                 root=save_dataset_directory,
                                                 episodes=episode_indices) 
-        except Exception as e:
-            logger.error(f"Failed to load {repo_id}: {e}")
-            delete_parsed_lerobot_dataset_files(save_dataset_directory)
-            continue
-            
-        datapoints_collected = yield from process_dataset_episodes(
+            datapoints_collected = yield from process_dataset_episodes(
             ds, max_datapoints, max_cameras, repo_id, camera_keys,
             episode_indices, datapoints_collected)
+        except Exception as e:
+            logger.error(f"Failed to load {repo_id}: {e}")
+            continue
         
+            
+        logger.info(f"{fetch_data.datasets_semaphor}=")
+        logger.info(f"{fetch_data.producer_slots}=")
         delete_parsed_lerobot_dataset_files(save_dataset_directory)
 
 
@@ -356,16 +371,18 @@ if __name__ == "__main__":
     # Save all frames for episode
     # parser.add_argument("--m_steps", type=float, default=0.01, help="Fraction of steps per episode to sample (e.g. 0.1 for 10%)")
     parser.add_argument("--max_cameras", type=int, default=1, help="Number of cameras to save (if not available, None will be saved)")
-    parser.add_argument("--max_datapoints", type=int, default=300, help="Maximum number of datapoints to collect (episodes)")
+    parser.add_argument("--max_datapoints", type=int, default=30_000, help="Maximum number of datapoints to collect (episodes)")
     parser.add_argument("--min_episodes", type=int, default=1, help="Minimum number of episodes to collect")
     parser.add_argument("--tmp_save_path", type=str, default="tmp_dir", help="Path to save temporary files")
     
-    
     args = parser.parse_args()
 
-    # candidates = get_candidate_datasets()
-    candidates = ['lerobot/aloha_mobile_cabinet']
-    
+    candidates = get_candidate_datasets()
+    # candidates = ['lerobot/aloha_mobile_cabinet']
+    # candidates = ['lerobot/svla_so100_sorting']
+    # failing: lerobot/metaworld_mt50
+    # candidates = ['lerobot/droid_1.0.1']
+
     logger.info(f"Found {len(candidates)} potential datasets.")
 
     tmp_save_directory = Path(args.tmp_save_path)
