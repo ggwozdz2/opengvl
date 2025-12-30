@@ -9,10 +9,14 @@ import torch
 from loguru import logger
 import datetime
 import boto3
+import io
+import PIL
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datetime import UTC
 from threading import Thread, Semaphore
 from dataclasses import dataclass, field
-from typing import Optional, List, Tuple, Dict, NamedTuple, Any
+from typing import Optional, List, Tuple, Dict, NamedTuple, Any, Generator
 from datasets import Dataset, Features, Image, Value
 from datetime import UTC, datetime
 from huggingface_hub import DatasetInfo, HfApi
@@ -185,6 +189,7 @@ def get_current_cameras_images(item,
                     img_np = (img_np * 255).astype(np.uint8)
                 else:
                     img_np = img_np.astype(np.uint8)
+            
             current_images.append(ImageWithCameraKey(img_np=img_np, 
                                                      camera_key=key))
 
@@ -364,24 +369,93 @@ def process_dataset_generator(dataset_ids: list[str],
         delete_parsed_lerobot_dataset_files(save_dataset_directory)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Collect reward model training data from LeRobot datasets.")
-    parser.add_argument("--output", type=str, required=True, help="Path to save output parquet dataset")
-    parser.add_argument("--n_episodes_percent", type=float, default=0.01, help="Fraction of episodes to sample (e.g. 0.1 for 10%)")
+def use_hf_dataset_saving(generator,
+                          features,
+                          output_path):
+    ds = Dataset.from_generator(generator, features=features,
+                                cache_dir=str(output_path / "temp_cache"),
+                                keep_in_memory=False) # num_proc=3
+    
+    ds.save_to_disk(str(output_path), max_shard_size="1GB")
+    logger.info(f"Saved dataset to {output_path}")
+
+
+def process_item(key: str, value: Any) -> Any:
+    if key.startswith("image_") and isinstance(value, np.ndarray):
+        img_pil: PIL.Image = PIL.Image.fromarray(value)
+        buffer = io.BytesIO()
+        img_pil.save(buffer, format='PNG') 
+        return buffer.getvalue()
+    return value
+
+
+def use_pyarrow_dataset_saving(output_path: Path,
+                               generator,
+                               batch_size: int = 10):
+    """
+    Saves data from a generator into multiple Parquet shards.
+    """
+    batch = []
+    shard_count = 0
+
+    def write_shard(data, index):
+        if not data:
+            return
+        logger.info(data[0].keys())
+        logger.info(data[0])
+        keys = data[0].keys()
+        
+        table = pa.Table.from_pydict({
+           key: [process_item(key, d[key]) 
+                 for d in data] for key in keys
+        })
+        file_path = output_path / f"shard_{index:06d}.parquet"
+        pq.write_table(table, file_path)
+        print(f"Saved: {file_path}")
+
+    for item in generator:
+        batch.append(item)
+        if len(batch) >= batch_size:
+            write_shard(batch, shard_count)
+            shard_count += 1
+            batch = []
+
+    if batch:
+        write_shard(batch, shard_count)
+
+    
+def get_args():
+    parser = argparse.ArgumentParser(
+        description="Collect reward model training data from LeRobot datasets.")
+    parser.add_argument("--output", type=str, required=True,
+                         help="Path to save output parquet dataset")
+    parser.add_argument("--n_episodes_percent", type=float, default=0.01,
+                         help="Fraction of episodes to sample (e.g. 0.1 for 10%)")
     # Save all frames for episode
-    # parser.add_argument("--m_steps", type=float, default=0.01, help="Fraction of steps per episode to sample (e.g. 0.1 for 10%)")
-    parser.add_argument("--max_cameras", type=int, default=1, help="Number of cameras to save (if not available, None will be saved)")
-    parser.add_argument("--max_datapoints", type=int, default=30_000, help="Maximum number of datapoints to collect (episodes)")
+    # parser.add_argument("--m_steps", type=float, default=0.01, 
+    #                     help="Fraction of steps per episode to sample (e.g. 0.1 for 10%)")
+    parser.add_argument("--max_cameras", type=int, default=1, 
+                        help="Number of cameras to save (if not available, None will be saved)")
+    parser.add_argument("--max_datapoints", type=int, default=10_000,
+                         help="Maximum number of datapoints to collect (episodes)")
     parser.add_argument("--min_episodes", type=int, default=1, help="Minimum number of episodes to collect")
     parser.add_argument("--tmp_save_path", type=str, default="tmp_dir", help="Path to save temporary files")
-    
-    args = parser.parse_args()
+    parser.add_argument("--saving_method", type=str, default="pyarrow",
+                        help="Saving dataset method, use: hf/pyarrow. 'hf' is dataset.save_to_disk, " \
+                        "pyarrow calls pyarrow writer to save data in batches.")
+    parser.add_argument("--batch_size", type=int, default=200, help="Batch size for pyarrow saving method")
 
-    candidates = get_candidate_datasets()
-    # candidates = ['lerobot/aloha_mobile_cabinet']
-    # candidates = ['lerobot/svla_so100_sorting']
-    # failing: lerobot/metaworld_mt50
-    # candidates = ['lerobot/droid_1.0.1']
+
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = get_args()
+
+    # candidates = get_candidate_datasets()
+    candidates = ['lerobot/aloha_mobile_cabinet']
+    # failing: lerobot/metaworld_mt50, 
+    # candidates = ['lerobot/droid_1.0.1']'lerobot/svla_so100_sorting'
 
     logger.info(f"Found {len(candidates)} potential datasets.")
 
@@ -393,9 +467,9 @@ if __name__ == "__main__":
         fetch_data = FetchedDataContainer()
         downloader_thread = Thread(target=dataset_download_job, 
             kwargs={"candidates": candidates, 
-                  "save_tmp_directory": tmp_save_directory,
-                  "fetched_data": fetch_data,
-                  "n_episodes_percent": args.n_episodes_percent})
+                    "save_tmp_directory": tmp_save_directory,
+                    "fetched_data": fetch_data,
+                    "n_episodes_percent": args.n_episodes_percent})
         downloader_thread.start()
 
         yield from process_dataset_generator(
@@ -408,23 +482,32 @@ if __name__ == "__main__":
             save_tmp_directory=tmp_save_directory
         )
 
-    # Define schema conforming to requirements
-    features = Features({
-        "dataset_id": Value("string"),
-        "episode_index": Value("int64"),
-        "step_index": Value("int64"),
-        "trajectory_length": Value("int64"),
-        "task_description": Value("string"),
-    })
-
-    for camera_number in range(args.max_cameras):
-        features[f"image_{camera_number}"] = Image()
-        features[f"camera_key_{camera_number}"] = Value("string")
-
-
-    logger.info("Starting data collection...")
-    ds = Dataset.from_generator(generator, features=features) # num_proc=3
-    
     output_path = Path(args.output)
-    ds.save_to_disk(str(output_path), max_shard_size="1GB")
-    logger.info(f"Saved dataset to {output_path}")
+    output_path.mkdir(parents=True, exist_ok=True)
+    logger.info("Starting data collection...")
+
+    if args.saving_method == "pyarrow":
+        use_pyarrow_dataset_saving(output_path=output_path,
+                                   generator=generator(), 
+                                   batch_size=args.batch_size)
+        
+    elif args.saving_method == "hf":
+        # Define schema conforming to requirements
+        features = Features({
+            "dataset_id": Value("string"),
+            "episode_index": Value("int64"),
+            "step_index": Value("int64"),
+            "trajectory_length": Value("int64"),
+            "task_description": Value("string"),
+        })
+
+        for camera_number in range(args.max_cameras):
+            features[f"image_{camera_number}"] = Image()
+            features[f"camera_key_{camera_number}"] = Value("string")        
+      
+        use_hf_dataset_saving(generator=generator,
+                              features=features,
+                              output_path=output_path)
+    else:
+        logger.error(f"Wrong saving method: {args.saving_method}, "
+                     "should be one of: [`hf`, `pyarrow`]")
